@@ -5,10 +5,14 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
+import hashlib
+import hmac
+import os
+import time
+from fastapi import FastAPI, HTTPException, Request, Response
+from pydantic import BaseModel
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
-import os
 from pathlib import Path
 
 app = FastAPI(title="Mergington High School API",
@@ -18,6 +22,67 @@ app = FastAPI(title="Mergington High School API",
 current_dir = Path(__file__).parent
 app.mount("/static", StaticFiles(directory=os.path.join(Path(__file__).parent,
           "static")), name="static")
+
+SESSION_COOKIE = "teacher_session"
+SESSION_DURATION_SECONDS = 8 * 60 * 60
+
+
+class TeacherCredentials(BaseModel):
+    username: str
+    password: str
+
+
+def _auth_settings() -> tuple[str, str, bytes] | None:
+    username = os.getenv("TEACHER_USERNAME")
+    password = os.getenv("TEACHER_PASSWORD")
+    secret = os.getenv("SESSION_SECRET")
+    if not username or not password or not secret or len(secret.encode()) < 32:
+        return None
+    return username, password, secret.encode()
+
+
+def _is_authenticated(request: Request, username: str, secret: bytes) -> bool:
+    token = request.cookies.get(SESSION_COOKIE, "")
+    if len(token) > 256:
+        return False
+
+    try:
+        expires_text, signature = token.split(".", maxsplit=1)
+        expires = int(expires_text)
+        signed_value = f"{username}:{expires_text}".encode()
+    except (ValueError, UnicodeEncodeError):
+        return False
+
+    if expires <= int(time.time()) or expires > int(time.time()) + SESSION_DURATION_SECONDS:
+        return False
+
+    expected_signature = hmac.new(secret, signed_value, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(
+        signature.encode(), expected_signature.encode()
+    )
+
+
+def _require_teacher(request: Request) -> None:
+    settings = _auth_settings()
+    if settings is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Teacher authentication is not configured"
+        )
+    username, _, secret = settings
+    if not _is_authenticated(request, username, secret):
+        raise HTTPException(status_code=401, detail="Teacher login required")
+
+
+def _secure_cookie() -> bool:
+    value = os.getenv("COOKIE_SECURE", "true").lower()
+    if value not in {"true", "false"}:
+        raise HTTPException(
+            status_code=500,
+            detail="COOKIE_SECURE must be set to true or false"
+        )
+    return value == "true"
+
 
 # In-memory activity database
 activities = {
@@ -88,9 +153,68 @@ def get_activities():
     return activities
 
 
+@app.get("/auth/session")
+def get_auth_session(request: Request):
+    settings = _auth_settings()
+    if settings is None:
+        return {"authenticated": False, "available": False}
+    username, _, secret = settings
+    authenticated = _is_authenticated(request, username, secret)
+    return {
+        "authenticated": authenticated,
+        "available": True,
+        "username": username if authenticated else None
+    }
+
+
+@app.post("/auth/login")
+def login(credentials: TeacherCredentials, response: Response):
+    settings = _auth_settings()
+    if settings is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Teacher authentication is not configured"
+        )
+
+    username, password, secret = settings
+    if not (
+        hmac.compare_digest(credentials.username.encode(), username.encode())
+        and hmac.compare_digest(credentials.password.encode(), password.encode())
+    ):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    expires = int(time.time()) + SESSION_DURATION_SECONDS
+    signed_value = f"{username}:{expires}".encode()
+    signature = hmac.new(secret, signed_value, hashlib.sha256).hexdigest()
+    response.set_cookie(
+        key=SESSION_COOKIE,
+        value=f"{expires}.{signature}",
+        max_age=SESSION_DURATION_SECONDS,
+        httponly=True,
+        secure=_secure_cookie(),
+        samesite="strict",
+        path="/"
+    )
+    return {"message": "Logged in"}
+
+
+@app.post("/auth/logout")
+def logout(response: Response):
+    response.delete_cookie(
+        key=SESSION_COOKIE,
+        httponly=True,
+        secure=_secure_cookie(),
+        samesite="strict",
+        path="/"
+    )
+    return {"message": "Logged out"}
+
+
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(activity_name: str, email: str, request: Request):
     """Sign up a student for an activity"""
+    _require_teacher(request)
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
@@ -111,8 +235,10 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(activity_name: str, email: str, request: Request):
     """Unregister a student from an activity"""
+    _require_teacher(request)
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
